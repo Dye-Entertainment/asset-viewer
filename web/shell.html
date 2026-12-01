@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Asset Viewer</title>
+<style>
+  :root { color-scheme: dark; --panel: #1b1e24; --line: #2c313a; --text: #d8dce3; --muted: #8b93a1;
+          --error: #ff5c5c; --warning: #f2b33d; --ok: #5cd67a; --accent: #4f8cff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #16181d; color: var(--text);
+               font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; }
+  #view { flex: 1; position: relative; min-width: 0; }
+  #canvas { display: block; width: 100%; height: 100%; outline: none; }
+  #status { position: absolute; left: 12px; bottom: 10px; color: var(--muted); font-size: 12px;
+            pointer-events: none; }
+  #panel { width: 400px; max-width: 45vw; background: var(--panel); border-left: 1px solid var(--line);
+           display: flex; flex-direction: column; }
+  section { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; margin: 0 0 6px; }
+  h2 { font-size: 12px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  #file-name { word-break: break-all; }
+  #summary { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+  button, label.button { background: #262a32; color: var(--text); border: 1px solid var(--line);
+                         border-radius: 4px; padding: 5px 10px; cursor: pointer; font: inherit; }
+  button.active { background: var(--accent); border-color: var(--accent); color: white; }
+  label.toggle { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; cursor: pointer; }
+  #issues { flex: 1; overflow-y: auto; padding: 0; margin: 0; list-style: none; }
+  #issues li { padding: 8px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  #issues li:hover { background: #222630; }
+  #issues li.selected { background: #263247; }
+  .severity { font-weight: 600; font-size: 11px; text-transform: uppercase; margin-right: 6px; }
+  .severity.error { color: var(--error); }
+  .severity.warning { color: var(--warning); }
+  .type { font-family: ui-monospace, monospace; }
+  .where, .hint { color: var(--muted); font-size: 12px; }
+  .ok { color: var(--ok); }
+  input[type=url] { width: 100%; background: #111318; color: var(--text); border: 1px solid var(--line);
+                    border-radius: 4px; padding: 5px 8px; font: inherit; margin-bottom: 6px; }
+  input[type=file] { display: none; }
+  .help { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="view">
+  <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="status">Loading viewer...</div>
+</div>
+<aside id="panel">
+  <section>
+    <h1 id="file-name">No mesh loaded</h1>
+    <div id="summary">Open a .gltf or .glb file, or pass ?file=&lt;url&gt;.</div>
+  </section>
+  <section>
+    <h2>View</h2>
+    <div class="buttons" id="modes">
+      <button data-mode="0" class="active" title="Key 1">Lit</button>
+      <button data-mode="1" title="Key 2">Normals</button>
+      <button data-mode="2" title="Key 3">Wireframe</button>
+      <button data-mode="3" title="Key 4">UV</button>
+      <button id="reset-camera" title="Key F">Reset camera</button>
+    </div>
+    <div style="margin-top:8px">
+      <label class="toggle"><input type="checkbox" id="highlight" checked> Highlight issues (H)</label>
+      <label class="toggle"><input type="checkbox" id="normal-lines"> Normal lines (N)</label>
+    </div>
+    <p class="help">Drag to orbit, right drag or shift drag to pan, wheel to zoom. In Lit view back
+      faces are purple. Highlighted triangles are red, problem vertices yellow, corners of problem
+      triangles orange.</p>
+  </section>
+  <section>
+    <h2>Open</h2>
+    <input type="url" id="url" placeholder="https://raw.githubusercontent.com/.../mesh.glb">
+    <div class="buttons">
+      <button id="open-url">Open URL</button>
+      <label class="button">Open file<input type="file" id="file" multiple accept=".gltf,.glb,.bin"></label>
+      <button data-sample="samples/inverted_cube.gltf">Sample: inverted</button>
+      <button data-sample="samples/broken_cube.gltf">Sample: broken</button>
+    </div>
+  </section>
+  <section style="padding-bottom:6px"><h2>Issues</h2></section>
+  <ul id="issues"></ul>
+</aside>
+<script>
+  const HINTS = {
+    inverted_normals: "Vertex normals point against the triangle winding. Check the Normals view or normal lines, then recalculate normals or flip the faces.",
+    unwelded_vertices: "Vertices share position, normal and UV with a neighbour but are separate. Merge by distance to weld them.",
+    duplicate_vertices: "Byte-identical vertices. Merge them to save memory.",
+    degenerate_triangles: "Zero-area triangles. Look in Wireframe view and dissolve them.",
+    unused_vertices: "Vertices no triangle uses.",
+    missing_normals: "No NORMAL attribute, the viewer shows face normals.",
+    missing_uvs: "The material uses textures but the mesh has no UVs. UV view shows magenta.",
+    non_unit_normals: "Normals are not normalized."
+  };
+  const statusElement = document.getElementById("status");
+  const issueList = document.getElementById("issues");
+  let viewerReady = false;
+  let markReady;
+  const ready = new Promise((resolve) => { markReady = resolve; });
+  let loadCounter = 0;
+  let selectedIssue = -1;
+  let initialIssue = null;
+
+  function setStatus(text) { statusElement.textContent = text; }
+
+  function call(name, types, args) { return Module.ccall(name, "number", types, args); }
+
+  function resizeCanvas() {
+    const view = document.getElementById("view");
+    if (viewerReady) { call("ViewerResize", ["number", "number"], [view.clientWidth, view.clientHeight]); }
+  }
+
+  function selectIssue(index) {
+    selectedIssue = index;
+    call("ViewerSelectIssue", ["number"], [index]);
+    for (const item of issueList.children) {
+      item.classList.toggle("selected", Number(item.dataset.index) === index);
+    }
+  }
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined) { node.textContent = text; }
+    return node;
+  }
+
+  function showReport(report) {
+    document.getElementById("file-name").textContent = report.path.split("/").pop();
+    const summary = document.getElementById("summary");
+    summary.textContent = report.status !== "checked"
+      ? report.status + ": " + report.message
+      : `${report.meshes} meshes, ${report.primitives} primitives, ${report.vertices} vertices, ` +
+        `${report.triangles} triangles, ${report.errors} errors, ${report.warnings} warnings`;
+    issueList.replaceChildren();
+    if (report.status === "checked" && report.issues.length === 0) {
+      issueList.appendChild(element("li", "ok", "No issues found."));
+    }
+    if (report.issues.length > 0) {
+      const all = element("li", "selected", `All issues (${report.issues.length})`);
+      all.dataset.index = -1;
+      all.onclick = () => selectIssue(-1);
+      issueList.appendChild(all);
+    }
+    report.issues.forEach((issue, index) => {
+      const item = element("li");
+      item.dataset.index = index;
+      const title = element("div");
+      title.appendChild(element("span", "severity " + issue.severity, issue.severity));
+      title.appendChild(element("span", "type", issue.type));
+      item.appendChild(title);
+      item.appendChild(element("div", "", issue.message));
+      item.appendChild(element("div", "where",
+        `mesh ${issue.mesh} '${issue.meshName}', primitive ${issue.primitive}, count ${issue.count}` +
+        (issue.locationsTruncated ? ", first 1000 shown" : "")));
+      if (HINTS[issue.type]) { item.appendChild(element("div", "hint", HINTS[issue.type])); }
+      item.onclick = () => selectIssue(index);
+      issueList.appendChild(item);
+    });
+    selectedIssue = -1;
+    if (initialIssue !== null && initialIssue < report.issues.length) { selectIssue(initialIssue); }
+    initialIssue = null;
+    setStatus(report.status === "checked" ? "" : "Could not read the mesh: " + report.message);
+  }
+
+  function writeFile(path, bytes) {
+    const directory = path.substring(0, path.lastIndexOf("/"));
+    FS.mkdirTree(directory);
+    FS.writeFile(path, bytes);
+  }
+
+  async function writeExternalBuffers(directory, gltfBytes, resolve) {
+    const json = JSON.parse(new TextDecoder().decode(gltfBytes));
+    for (const buffer of json.buffers || []) {
+      if (!buffer.uri || buffer.uri.startsWith("data:")) { continue; }
+      const bytes = await resolve(buffer.uri);
+      if (bytes) { writeFile(directory + "/" + decodeURIComponent(buffer.uri), bytes); }
+    }
+  }
+
+  function loadPath(path) {
+    call("ViewerLoadFile", ["string"], [path]);
+  }
+
+  async function fetchBytes(url) {
+    const response = await fetch(url);
+    if (!response.ok) { throw new Error(`HTTP ${response.status} for ${url}`); }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
+  async function loadUrl(url) {
+    try {
+      setStatus("Downloading " + url);
+      const absolute = new URL(url, location.href);
+      const name = decodeURIComponent(absolute.pathname.split("/").pop()) || "mesh.glb";
+      const directory = "/input/" + (++loadCounter);
+      const bytes = await fetchBytes(absolute.href);
+      await ready;
+      writeFile(directory + "/" + name, bytes);
+      if (name.toLowerCase().endsWith(".gltf")) {
+        await writeExternalBuffers(directory, bytes, (uri) => fetchBytes(new URL(uri, absolute).href));
+      }
+      setStatus("");
+      loadPath(directory + "/" + name);
+    } catch (error) {
+      setStatus("Could not download the mesh (" + error.message + "). Files in private repositories " +
+                "cannot be fetched by this page.");
+    }
+  }
+
+  async function loadLocalFiles(files) {
+    await ready;
+    const directory = "/input/" + (++loadCounter);
+    let main = null;
+    for (const file of files) {
+      writeFile(directory + "/" + file.name, new Uint8Array(await file.arrayBuffer()));
+      if (/\.(gltf|glb)$/i.test(file.name)) { main = file.name; }
+    }
+    if (main) { loadPath(directory + "/" + main); } else { setStatus("Pick a .gltf or .glb file."); }
+  }
+
+  document.querySelectorAll("#modes button[data-mode]").forEach((button) => {
+    button.onclick = () => {
+      document.querySelectorAll("#modes button[data-mode]").forEach((other) => other.classList.remove("active"));
+      button.classList.add("active");
+      call("ViewerSetViewMode", ["number"], [Number(button.dataset.mode)]);
+    };
+  });
+  document.getElementById("reset-camera").onclick = () => call("ViewerResetCamera", [], []);
+  document.getElementById("highlight").onchange = (event) =>
+    call("ViewerSetHighlightIssues", ["number"], [event.target.checked ? 1 : 0]);
+  document.getElementById("normal-lines").onchange = (event) =>
+    call("ViewerSetShowNormals", ["number"], [event.target.checked ? 1 : 0]);
+  document.getElementById("open-url").onclick = () => {
+    const url = document.getElementById("url").value.trim();
+    if (url) {
+      const page = new URL(location.href);
+      page.searchParams.set("file", url);
+      history.replaceState(null, "", page);
+      loadUrl(url);
+    }
+  };
+  document.getElementById("file").onchange = (event) => loadLocalFiles(event.target.files);
+  document.querySelectorAll("button[data-sample]").forEach((button) => {
+    button.onclick = () => loadUrl(button.dataset.sample);
+  });
+  const view = document.getElementById("view");
+  view.addEventListener("dragover", (event) => event.preventDefault());
+  view.addEventListener("drop", (event) => { event.preventDefault(); loadLocalFiles(event.dataTransfer.files); });
+  window.addEventListener("resize", resizeCanvas);
+  window.addEventListener("keydown", (event) => {
+    if (event.target.tagName === "INPUT") { return; }
+    const buttons = document.querySelectorAll("#modes button[data-mode]");
+    if (event.key >= "1" && event.key <= "4") { buttons[Number(event.key) - 1].click(); }
+    if (event.key === "h") { document.getElementById("highlight").click(); }
+    if (event.key === "n") { document.getElementById("normal-lines").click(); }
+    if (event.key === "f") { document.getElementById("reset-camera").click(); }
+  });
+
+  var Module = {
+    canvas: document.getElementById("canvas"),
+    print: (text) => console.log(text),
+    printErr: (text) => console.warn(text),
+    onViewerReport: showReport,
+    onViewerReady: () => {
+      viewerReady = true;
+      setStatus("");
+      resizeCanvas();
+      markReady();
+    }
+  };
+
+  const parameters = new URLSearchParams(location.search);
+  ready.then(() => {
+    const modes = { lit: 0, normals: 1, wireframe: 2, uv: 3 };
+    const mode = modes[(parameters.get("view") || "").toLowerCase()];
+    if (mode !== undefined) { document.querySelectorAll("#modes button[data-mode]")[mode].click(); }
+    if (parameters.get("normals") === "1") { document.getElementById("normal-lines").click(); }
+  });
+  if (/^\d+$/.test(parameters.get("issue") || "")) { initialIssue = Number(parameters.get("issue")); }
+  const requested = parameters.get("file");
+  if (requested) {
+    document.getElementById("url").value = requested;
+    loadUrl(requested);
+  }
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

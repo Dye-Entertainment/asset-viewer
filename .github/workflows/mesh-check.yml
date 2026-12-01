@@ -1,0 +1,140 @@
+name: Mesh check
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: "Runner label for the job"
+        type: string
+        default: ubuntu-latest
+      strict:
+        description: "Count warnings (inverted normals, unwelded vertices, ...) as issues"
+        type: boolean
+        default: true
+      fail-on-issues:
+        description: "Fail the job when mesh-check reports issues"
+        type: boolean
+        default: false
+      lfs:
+        description: "Check out Git LFS files"
+        type: boolean
+        default: false
+      viewer-url:
+        description: "Asset viewer page that the PR comment links to"
+        type: string
+        default: "https://dye-entertainment.github.io/asset-viewer/"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  mesh-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      TOOLS_URL: ${{ inputs.viewer-url }}tools
+    steps:
+      - name: Checkout the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          lfs: ${{ inputs.lfs }}
+          persist-credentials: false
+
+      - name: List changed meshes
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+            --jq '.[] | select(.status != "removed") | .filename' \
+            | grep -iE '\.(gltf|glb)$' > "$RUNNER_TEMP/meshes.txt" || true
+          echo "count=$(wc -l < "$RUNNER_TEMP/meshes.txt" | tr -d ' ')" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/meshes.txt"
+
+      - uses: actions/setup-node@v4
+        if: steps.changed.outputs.count != '0'
+        with:
+          node-version: 20
+
+      - name: Download mesh-check
+        if: steps.changed.outputs.count != '0'
+        run: |
+          curl -fsSL "$TOOLS_URL/mesh-check.js" -o "$RUNNER_TEMP/mesh-check.js"
+          curl -fsSL "$TOOLS_URL/mesh_check_comment.js" -o "$RUNNER_TEMP/mesh_check_comment.js"
+
+      - name: Run mesh-check
+        id: check
+        if: steps.changed.outputs.count != '0'
+        env:
+          STRICT: ${{ inputs.strict && '-strict' || '' }}
+        run: |
+          mapfile -t meshes < "$RUNNER_TEMP/meshes.txt"
+          set +e
+          node "$RUNNER_TEMP/mesh-check.js" $STRICT -o "$RUNNER_TEMP/mesh-check-report.json" "${meshes[@]}"
+          echo "exit-code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Collect meshes for the artifact
+        if: steps.changed.outputs.count != '0' && (github.event.repository.private || inputs.lfs)
+        run: |
+          mkdir -p "$RUNNER_TEMP/mesh-files"
+          while IFS= read -r mesh; do
+            cp --parents "$mesh" "$RUNNER_TEMP/mesh-files/"
+            if [[ "${mesh,,}" == *.gltf ]]; then
+              find "$(dirname "$mesh")" -maxdepth 1 -iname '*.bin' \
+                -exec cp --parents {} "$RUNNER_TEMP/mesh-files/" \;
+            fi
+          done < "$RUNNER_TEMP/meshes.txt"
+
+      - name: Upload meshes as an artifact
+        if: steps.changed.outputs.count != '0' && (github.event.repository.private || inputs.lfs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-check-files
+          path: ${{ runner.temp }}/mesh-files
+          retention-days: 14
+
+      - name: Post or update the PR comment
+        if: steps.changed.outputs.count != '0'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          VIEWER_URL: ${{ inputs.viewer-url }}
+          DIRECT_LINKS: ${{ !github.event.repository.private && !inputs.lfs }}
+        with:
+          script: |
+            const fs = require("fs");
+            const { MARKER, buildComment } = require(`${process.env.RUNNER_TEMP}/mesh_check_comment.js`);
+            const report = JSON.parse(
+              fs.readFileSync(`${process.env.RUNNER_TEMP}/mesh-check-report.json`, "utf8")
+            );
+            const pull = context.payload.pull_request;
+            const body = buildComment(report, {
+              viewer: process.env.VIEWER_URL,
+              repository: pull.head.repo.full_name,
+              sha: pull.head.sha,
+              runUrl: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              directLinks: process.env.DIRECT_LINKS === "true",
+              artifactName: "mesh-check-files"
+            });
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: pull.number, per_page: 100
+            });
+            const existing = comments.find((comment) => comment.body && comment.body.includes(MARKER));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: pull.number, body });
+            }
+
+      - name: Fail on mesh issues
+        if: inputs.fail-on-issues && steps.check.outputs.exit-code != '' && steps.check.outputs.exit-code != '0'
+        run: |
+          echo "mesh-check reported issues, see the PR comment" >&2
+          exit 1
