@@ -1,0 +1,66 @@
+name: Deploy viewer to GitHub Pages
+
+on:
+  push:
+    branches: ["master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  EMSDK_VERSION: "7.0.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with the evogine submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          ssh-key: ${{ secrets.EVOGINE_SSH_KEY }}
+
+      - name: Fetch the evogine submodules the viewer needs
+        run: make submodules
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Set up emsdk
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+
+      - name: Build the viewer and mesh-check.js
+        run: make pages EMSDK="$EMSDK"
+
+      - name: Smoke test mesh-check.js
+        run: |
+          node site/tools/mesh-check.js -strict samples/clean_cube.gltf
+          if node site/tools/mesh-check.js -strict samples/inverted_cube.gltf; then
+            echo "mesh-check.js did not report the inverted sample" >&2
+            exit 1
+          fi
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
